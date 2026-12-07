@@ -5,6 +5,7 @@ edition = "2021"
 
 [lib]
 name = "_core"               # the compiled module is tilec/_core.*.so
+path = "src/metal/src/lib.rs"
 crate-type = ["cdylib"]
 
 [dependencies]

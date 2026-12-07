@@ -2,8 +2,8 @@ from pathlib import Path
 
 import torch
 
-import tilec
-from tilec.ext import _matmul_tiled, _matrix_mul_tiled
+import metal.tilec as tilec
+from metal.tilec.ext import _matmul_tiled, _matrix_mul_tiled
 
 SIZES = [
     (512, 512, 512),

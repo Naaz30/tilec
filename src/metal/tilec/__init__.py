@@ -3,8 +3,8 @@ Python parses a @jit kernel into an AST; the Rust core (tilec._core) turns
 the AST into IR and the IR into Metal, which runs through PyTorch's MPS backend.
 """
 
-from . import ext, language
-from ._core import CompileError
+from ....tilec import ext, language
+from ....tilec._core import CompileError
 from .jit import jit
 
 __all__ = ["ext", "jit", "language", "CompileError"]

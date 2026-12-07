@@ -1,6 +1,6 @@
 target/
 __pycache__/
 *.so
-mlir/build/
+src/metal/mlir/build/
 README.md
-bench/build/
+src/metal/bench/build/
