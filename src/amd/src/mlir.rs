@@ -16,10 +16,7 @@
 
 use pyo3::prelude::*;
 
-use std::collections::HashMap;
-
 use crate::ir::{Attr, Function};
-use crate::CompileError;
 
 const PATCH_ROW_SIZE: usize = 4;
 const PATCH_COL_SIZE: usize = 4;
@@ -83,11 +80,8 @@ pub fn get_patch(backend: &mut Backend) -> (String, String) {
     (row0, col0)
 }
 
-pub fn load(backend: &mut Backend, f: &Function, ptr: usize, matrix_ssa: &str, num_warps: usize) -> PyResult<Vec<String>> {
+pub fn load(backend: &mut Backend, f: &Function, ptr: usize, matrix_ssa: &str, num_warps: usize) -> Vec<String> {
     assert_eq!(num_warps, NUMWARPS);
-    if f.ty(ptr).shape.len() != 2 {
-        return Err(CompileError::new_err("AMD backend: load expects a 2-D tile of pointers"));
-    }
 
     let (row0, col0) = get_patch(backend);
 
@@ -98,12 +92,12 @@ pub fn load(backend: &mut Backend, f: &Function, ptr: usize, matrix_ssa: &str, n
             let cj = emit(backend, format!("arith.constant {j} : i32"));
             let row = emit(backend, format!("arith.addi {row0}, {ci} : i32"));
             let col = emit(backend, format!("arith.addi {col0}, {cj} : i32"));
-            let e = eval(backend, f, ptr, &[row, col])?;
+            let e = eval(backend, f, ptr, &[row, col]);
             let e = emit(backend, format!("arith.index_cast {e} : i32 to index"));
             values.push(emit(backend, format!("memref.load {matrix_ssa}[{e}] : memref<?xf32>")));
         }
     }
-    Ok(values)
+    values
 }
 
 fn arg_of(f: &Function, v: usize) -> Option<usize> {
@@ -114,87 +108,63 @@ fn arg_of(f: &Function, v: usize) -> Option<usize> {
     arg_of(f, *op.operands.first()?)
 }
 
-fn arange(backend: &mut Backend, f: &Function, v: usize) {
-    let op = f.ops.iter().find(|op| op.result == Some(v)).unwrap();
-    if let Attr::Int(start) = op.attr("start") {
-        backend.symbols.insert(v, Symbol::Arange(*start));
-    }
-}
-
-fn eval(backend: &mut Backend, f: &Function, v: usize, idx: &[String]) -> PyResult<String> {
-    match backend.symbols.get(&v) {
-        Some(Symbol::Value(s)) => return Ok(s.clone()),
-        Some(Symbol::Arange(start)) => {
-            let start = *start;
-            let s = emit(backend, format!("arith.constant {start} : i32"));
-            return Ok(emit(backend, format!("arith.addi {s}, {} : i32", idx[0])));
-        }
-        None => {}
-    }
-
+fn eval(backend: &mut Backend, f: &Function, v: usize, idx: &[String]) -> String {
     if let Some(a) = f.params.iter().position(|(_, p)| *p == v) {
-        let out = if f.ty(v).ptr {
-            emit(backend, "arith.constant 0 : i32".to_string())
-        } else {
-            let c0 = emit(backend, "arith.constant 0 : index".to_string());
-            emit(backend, format!("memref.load %a{a}[{c0}] : memref<1x{}>", f.ty(v).elem.name()))
-        };
-        backend.symbols.insert(v, Symbol::Value(out.clone()));
-        return Ok(out);
+        if f.ty(v).ptr {
+            return emit(backend, "arith.constant 0 : i32".to_string());
+        }
+        let c0 = emit(backend, "arith.constant 0 : index".to_string());
+        return emit(backend, format!("memref.load %a{a}[{c0}] : memref<1xi32>"));
     }
 
     let op = f.ops.iter().find(|op| op.result == Some(v)).unwrap();
-    let out = if op.opcode == "addptr" || (op.opcode == "binary" && matches!(op.attr("kind"), Attr::Str("add"))) {
-        let a = eval(backend, f, op.operands[0], idx)?;
-        let b = eval(backend, f, op.operands[1], idx)?;
-        emit(backend, format!("arith.addi {a}, {b} : i32"))
-    } else if op.opcode == "binary" && matches!(op.attr("kind"), Attr::Str("mul")) {
-        let a = eval(backend, f, op.operands[0], idx)?;
-        let b = eval(backend, f, op.operands[1], idx)?;
-        emit(backend, format!("arith.muli {a}, {b} : i32"))
-    } else if op.opcode == "constant" {
-        match op.attr("value") {
-            Attr::Int(c) => emit(backend, format!("arith.constant {c} : i32")),
-            a => return Err(CompileError::new_err(format!("AMD backend: unsupported constant {a} in an address"))),
+    match op.opcode {
+        "arange" => {
+            let Attr::Int(start) = op.attr("start") else { unreachable!() };
+            let s = emit(backend, format!("arith.constant {start} : i32"));
+            emit(backend, format!("arith.addi {s}, {} : i32", idx[0]))
         }
-    } else if op.opcode == "broadcast" {
-        let src = op.operands[0];
-        let shape = f.ty(src).shape.clone();
-        let skip = idx.len() - shape.len();
-        let mut sub = Vec::new();
-        for (d, &n) in shape.iter().enumerate() {
-            sub.push(if n == 1 { emit(backend, "arith.constant 0 : i32".to_string()) } else { idx[skip + d].clone() });
+        "program_id" => {
+            let axis = match op.attr("axis") {
+                Attr::Int(1) => "y",
+                Attr::Int(2) => "z",
+                _ => "x",
+            };
+            program_id(backend, axis)
         }
-        eval(backend, f, src, &sub)?
-    } else if op.opcode == "expand_dims" {
-        let Attr::Int(axis) = op.attr("axis") else { unreachable!() };
-        let mut sub = idx.to_vec();
-        sub.remove(*axis as usize);
-        eval(backend, f, op.operands[0], &sub)?
-    } else {
-        return Err(CompileError::new_err(format!("AMD backend: cannot evaluate {} in an address", op.opcode)));
-    };
-
-    if f.ty(v).shape.is_empty() {
-        backend.symbols.insert(v, Symbol::Value(out.clone()));
+        "constant" => {
+            let Attr::Int(c) = op.attr("value") else { panic!("AMD backend: only integer constants in addresses") };
+            emit(backend, format!("arith.constant {c} : i32"))
+        }
+        "addptr" | "binary" => {
+            let a = eval(backend, f, op.operands[0], idx);
+            let b = eval(backend, f, op.operands[1], idx);
+            if op.opcode == "binary" && matches!(op.attr("kind"), Attr::Str("mul")) {
+                emit(backend, format!("arith.muli {a}, {b} : i32"))
+            } else {
+                emit(backend, format!("arith.addi {a}, {b} : i32"))
+            }
+        }
+        "broadcast" => eval(backend, f, op.operands[0], idx),
+        "expand_dims" => {
+            let Attr::Int(axis) = op.attr("axis") else { unreachable!() };
+            let mut sub = idx.to_vec();
+            sub.remove(*axis as usize);
+            eval(backend, f, op.operands[0], &sub)
+        }
+        other => panic!("AMD backend: cannot evaluate {other}"),
     }
-    Ok(out)
 }
 
-pub enum Symbol {
-    Value(String),
-    Arange(i64),
-}
 
 pub struct Backend {
     pub ssa: usize,
     pub body: Vec<String>,
-    pub symbols: HashMap<usize, Symbol>,
 }
 
 impl Backend {
     pub fn new() -> Backend {
-        Backend { ssa: 0, body: Vec::new(), symbols: HashMap::new() }
+        Backend { ssa: 0, body: Vec::new() }
     }
 
     pub fn get_ssa(&mut self) -> String {
@@ -229,17 +199,12 @@ impl Backend {
                     Attr::Int(2) => "z",
                     _ => "x",
                 };
-                let id = program_id(self, axis);
-                self.symbols.insert(op.result.unwrap(), Symbol::Value(id));
-            }
-
-            if op.opcode == "arange" {
-                arange(self, f, op.result.unwrap());
+                program_id(self, axis);
             }
 
             if op.opcode == "load" {
                 if let Some(a) = arg_of(f, op.operands[0]) {
-                    load(self, f, op.operands[0], &format!("%a{a}"), num_warps)?;
+                    load(self, f, op.operands[0], &format!("%a{a}"), num_warps);
                 }
             }
         }
