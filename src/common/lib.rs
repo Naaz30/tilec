@@ -1,6 +1,9 @@
 mod frontend;
 mod ir;
-mod mlir;
+#[path = "../metal/src/mlir.rs"]
+mod metal;
+#[path = "../amd/src/mlir.rs"]
+mod amd;
 
 use std::collections::HashMap;
 
@@ -22,10 +25,10 @@ fn parse_type(s: &str) -> PyResult<Type> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (fdef, param_types, constexprs, globals, source, first_line, num_warps=4))]
+#[pyo3(signature = (fdef, param_types, constexprs, globals, source, first_line, num_warps=4, backend="metal"))]
 fn compile<'py>(fdef: Bound<'py, PyAny>, param_types: HashMap<String, String>,
                 constexprs: Bound<'py, PyDict>, globals: Bound<'py, PyDict>,
-                source: &str, first_line: usize, num_warps: usize) -> PyResult<(String, String)> {
+                source: &str, first_line: usize, num_warps: usize, backend: &str) -> PyResult<(String, String)> {
     let types = param_types.iter()
         .map(|(k, v)| Ok((k.clone(), parse_type(v)?)))
         .collect::<PyResult<HashMap<_, _>>>()?;
@@ -33,12 +36,19 @@ fn compile<'py>(fdef: Bound<'py, PyAny>, param_types: HashMap<String, String>,
     let mut fe = frontend::FrontEnd::new(&name, globals, source, first_line);
     fe.build(&fdef, &types, &constexprs)?;
     let ir = fe.func.to_string();
-    match std::env::var("TILEC_OPT") {
-        Ok(tool) if !tool.is_empty() => {
-            let (opt, msl) = mlir::lower(&tool, &mlir::generate(&fe.func, num_warps)?)?;
-            Ok((format!("{ir}\n\n{opt}"), msl))
+    match backend {
+        "metal" => match std::env::var("TILEC_OPT") {
+            Ok(tool) if !tool.is_empty() => {
+                let (opt, msl) = metal::lower(&tool, &metal::generate(&fe.func, num_warps)?)?;
+                Ok((format!("{ir}\n\n{opt}"), msl))
+            }
+            _ => Err(CompileError::new_err(format!("only lowering via mlir supported now"))),
+        },
+        "amd" => {
+            let (opt, code) = amd::lower("", &amd::generate(&fe.func, num_warps)?)?;
+            Ok((format!("{ir}\n\n{opt}"), code))
         }
-        _ => Err(CompileError::new_err(format!("only lowering via mlir supported now"))),
+        _ => Err(CompileError::new_err(format!("unknown backend {backend:?} (use \"metal\" or \"amd\")"))),
     }
 }
 

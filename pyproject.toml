@@ -13,6 +13,6 @@ dependencies = ["torch>=2.5"]
 test = ["pytest", "numpy"]
 
 [tool.maturin]
-module-name = "tilec._core"          # src/metal/src/lib.rs becomes tilec/_core.*.so
-python-source = "src/metal"          # the Python package is src/metal/tilec
+module-name = "tilec._core"          # src/common/lib.rs becomes src/tilec/_core.*.so
+python-source = "src"                # the Python package is src/tilec
 features = ["pyo3/extension-module"]
